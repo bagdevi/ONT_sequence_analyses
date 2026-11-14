@@ -1,0 +1,8 @@
+Selects the highest mean-quality reads up to the requested percentage.
+Mean quality calculation: decode Phred+33, average per-base error probabilities, then convert the average back to Phred.
+FASTQ input may have wrapped sequence and quality lines.
+
+Usage: perl select_high_quality_ont_reads.pl --input <fastq ONT reads> --output <output file name>  --percent <1-100> [--format fastq|fasta] [--threads N (or -t N)]
+Use --format to define output sequence format; the default is fastq.
+Use  --threads (-t) to set the number of quality-calculation workers; the default is 1.
+

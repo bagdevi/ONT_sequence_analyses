@@ -1,0 +1,17 @@
+# The conda packages ONT2cleanDuplex uses. install.sh does NOT use this file as it is: it writes a reduced
+# tools/environment.generated.yml with only the tools you did not give a path for (--samtools-path, ...).
+# Use this file by hand with:  conda env create -f environment.yml
+# Not in here: pod5 (installed with pip into this environment), Dorado and Porechop (downloaded by install.sh from their official sources).
+name: ONT2cleanDuplex
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults          # ignore the 'defaults' channel from ~/.condarc: mixing it in makes solving very slow / conflicting
+dependencies:
+  - python >=3.8
+  - pip
+  - samtools >=1.17
+  - nanofilt
+  - curl
+  - pip:
+      - pod5

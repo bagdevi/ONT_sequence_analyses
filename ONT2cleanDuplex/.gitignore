@@ -1,0 +1,5 @@
+# created by install.sh / by running the tests
+tools/
+config/ONT2cleanDuplex.conf
+__pycache__/
+*.pyc

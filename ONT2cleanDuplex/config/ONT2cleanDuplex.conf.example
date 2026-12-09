@@ -1,0 +1,37 @@
+# ONT2cleanDuplex configuration - copy to ONT2cleanDuplex.conf (or ~/.config/ONT2cleanDuplex/ONT2cleanDuplex.conf) and edit.
+# This is a plain shell file: KEY=value, no spaces around "=". install.sh writes
+# config/ONT2cleanDuplex.conf for you with the paths it found. Any setting can also be overridden
+# per run:  ONT2cleanDuplex cleanreads ... --set MIN_LEN=500      (precedence: built-in default < config < command line)
+
+# ---------------------------------------------------------------- tool locations
+# install.sh fills this in with the path of every program it installed or that you pointed it to. You can also set any of
+# them by hand: an executable named here is used instead of the same program found in PATH.
+#ENV_BIN=/opt/ONT2cleanDuplex/tools/env/bin           # conda env: python, samtools, NanoFilt (+ pod5 installed with pip)
+#DORADO_BIN=/opt/ONT2cleanDuplex/tools/dorado-2.1.1-linux-x64/bin/dorado
+#POD5_BIN=/opt/ONT2cleanDuplex/tools/env/bin/pod5
+#SAMTOOLS_BIN=/opt/ONT2cleanDuplex/tools/env/bin/samtools
+#NANOFILT_BIN=/opt/ONT2cleanDuplex/tools/env/bin/NanoFilt
+#PORECHOP_BIN=/opt/ONT2cleanDuplex/tools/Porechop-0.2.4/bin/porechop   # built by install.sh (not from conda)
+
+# ---------------------------------------------------------------- general
+#THREADS=32                       # default: all available cores
+
+# ---------------------------------------------------------------- basecalling
+#KIT_NAME=SQK-NBD114-24           # sequencing / barcoding kit of the run (or --kit on the command line)
+#MULTIPLEXED=auto                 # auto = look the kit up (unknown kit -> ONT2cleanDuplex asks); yes | no to force
+DORADO_MODEL=sup                  # 'sup' = automatically chosen super-accuracy model (needs internet the
+                                  # first time, or: dorado download --model sup)
+#DORADO_EXTRA=""                  # extra options for dorado basecaller / duplex
+#DORADO_DUPLEX_EXTRA=""           # extra options for dorado duplex only, e.g. "--device cuda:0"
+#DORADO_DUPLEX_RETRY_EXTRA="--batchsize 64"   # after a crash (segmentation fault ...) dorado duplex is run once more with these added; "" = no retry
+#DORADO_DEMUX_EXTRA=""            # extra options for dorado demux
+INCLUDE_UNCLASSIFIED=0            # 1 = also run duplex on the reads dorado could not assign to a barcode
+KEEP_INTERMEDIATE=0               # 1 = keep simplex calls, demux BAMs and pod5 subsets (large)
+
+# ---------------------------------------------------------------- cleanreads
+USE_PORECHOP=1                    # 0 = skip the porechop adapter-cleanup step
+MIN_Q=20                          # minimum mean read quality
+MIN_LEN=1000                      # minimum read length
+MIN_GC=0.01                       # minimum GC fraction
+MAX_GC=0.99                       # maximum GC fraction
+#CLEAN_POOL=1                     # loose files of the input folder are ONE sample instead of one sample per file

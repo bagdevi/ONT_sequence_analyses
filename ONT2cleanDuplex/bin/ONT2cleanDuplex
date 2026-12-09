@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# ONT2cleanDuplex - ONT pod5 -> duplex basecalling -> clean duplex reads (FASTQ + FASTA)
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+export ONT2CLEANDUPLEX_HOME="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck disable=SC1091
+. "$ONT2CLEANDUPLEX_HOME/lib/common.sh"
+# shellcheck disable=SC1091
+. "$ONT2CLEANDUPLEX_HOME/lib/check.sh"
+VERSION="$(cat "$ONT2CLEANDUPLEX_HOME/VERSION" 2>/dev/null || echo dev)"
+
+MODULES="basecalling cleanreads"
+W_BC="basecalling-cleanreads"
+
+usage() {
+cat <<EOF
+ONT2cleanDuplex $VERSION - nanopore pod5 data -> duplex reads -> clean duplex reads (FASTQ + FASTA)
+
+MODULES (each can be run on its own)
+  basecalling   pod5 folder -> duplex BAM per barcode (or for the whole run) + duplex count table
+                  multiplexing kit : dorado basecaller --kit-name -> dorado demux --no-classify -> pod5 subset per barcode -> dorado duplex
+                  other kits       : dorado duplex on the whole run
+  cleanreads    duplex BAM/FASTQ -> clean FASTQ + FASTA + report of the reads left after every step
+                  remove simplex reads that contributed to duplex reads -> dorado demux again (multiplexed) or
+                  dorado trim --no-trim-primers (not multiplexed) -> porechop -> NanoFilt (avg Q, length, GC) -> rename
+
+WORKFLOW (both modules chained; the output of basecalling is the input of cleanreads)
+    $W_BC    pod5 folder -> duplex BAMs -> clean reads      ('all' is an alias)
+  Run it as:  ONT2cleanDuplex $W_BC -i POD5_DIR -o OUTDIR --kit KIT
+
+OTHER COMMANDS
+  check [module|workflow]   verify tools, GPU, kit              (default: everything)
+  workflows                 list the workflow
+  version
+
+OPTIONS
+  -i, --input PATH      (aliases: --pod5 --bam --fastq) input of the first module:
+                          basecalling  pod5 folder
+                          cleanreads   one BAM/FASTQ file (= 1 sample); a folder with BAM/FASTQ files (1 sample per
+                                       file); or a folder with sub-folders, nested too (1 sample per sub-folder;
+                                       unclassified*, *_fail, *_skip are left out)
+                        Without -i, cleanreads takes the duplex BAMs that basecalling wrote to -o OUTDIR.
+  -o, --outdir DIR      output folder; creates 01_basecalling 02_cleanreads logs
+  -n, --name NAME       run name used in file names (default: name of the output folder)
+  -c, --config FILE     config file (default: ./ONT2cleanDuplex.conf, ~/.config/ONT2cleanDuplex/, <bundle>/config/ONT2cleanDuplex.conf)
+  -t, --threads N       threads
+      --kit NAME        sequencing kit, e.g. SQK-NBD114-24   (or KIT_NAME in the config)
+      --multiplexed yes|no   override the kit lookup. A kit that is not in the built-in list makes ONT2cleanDuplex ask.
+      --min-q N         minimum average read Q    (default 20)       (cleanreads)
+      --min-len N       minimum read length       (default 1000)     (cleanreads)
+      --model NAME      dorado model: sup (default), hac, fast or a path
+      --keep-intermediate  basecalling: keep simplex calls, demux BAMs and pod5 subsets
+      --include-unclassified  basecalling: also run duplex on the unclassified reads
+      --set KEY=VALUE   override any config setting, e.g. --set USE_PORECHOP=0
+      --force           redo work even if outputs already exist
+      --dry-run         show what would be run, change nothing
+  -h, --help
+
+EXAMPLES
+  ONT2cleanDuplex check --kit SQK-NBD114-24
+  ONT2cleanDuplex $W_BC -i /data/run1/pod5 -o /data/results/run1 --kit SQK-NBD114-24
+  ONT2cleanDuplex basecalling -i /data/run1/pod5 -o /data/results/run1 --kit SQK-LSK114
+  ONT2cleanDuplex cleanreads  -i /data/run1/duplex_bams -o /data/results/run1 --kit SQK-NBD114-24 --min-len 500
+EOF
+}
+
+# canonical, case-insensitive names
+canon() {
+  case "${1,,}" in
+    basecalling) echo basecalling;; cleanreads) echo cleanreads;;
+    all|"${W_BC,,}") echo "$W_BC";;
+    check|workflows|workflow|version|--version|help|-h|--help) echo "${1,,}";;
+    *) echo "";;
+  esac
+}
+workflow_chain() {
+  case "$1" in
+    "$W_BC") echo "basecalling cleanreads";;
+    *) echo "";;
+  esac
+}
+
+[ $# -ge 1 ] || { usage; exit 1; }
+CMD="$(canon "$1")"; [ -n "$CMD" ] || { echo "unknown command: $1" >&2; usage; exit 1; }
+shift
+WF=""
+case "$CMD" in
+  -h|--help|help) usage; exit 0;;
+  version|--version) echo "ONT2cleanDuplex $VERSION"; exit 0;;
+  workflows) printf '%s\n' "$W_BC"; exit 0;;
+  workflow) [ $# -ge 1 ] || die "usage: ONT2cleanDuplex workflow <name> ...   (name: $W_BC)"
+            WF="$(canon "$1")"; shift
+            [ -n "$(workflow_chain "$WF")" ] || die "unknown workflow (see: ONT2cleanDuplex workflows)"
+            CMD=workflow;;
+  check) ;;
+esac
+if [ -n "$(workflow_chain "$CMD")" ]; then WF="$CMD"; CMD=workflow; fi
+if [ "$CMD" = workflow ]; then CHAIN="$(workflow_chain "$WF")"
+elif [ "$CMD" = check ]; then
+  CHAIN="$MODULES"
+  if [ $# -ge 1 ] && [[ "$1" != -* ]]; then
+    c="$(canon "$1")"
+    if [[ " $MODULES " == *" $c "* ]]; then CHAIN="$c"
+    elif [ -n "$(workflow_chain "$c")" ]; then CHAIN="$(workflow_chain "$c")"
+    else die "check: unknown module/workflow '$1'"; fi
+    shift
+  fi
+else CHAIN="$CMD"; fi
+
+INPUT="" OUTDIR="" NAME="" CONFIG="" DRY_RUN=0
+overrides=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i|--input|--pod5|--bam|--fastq) INPUT="${2:?}"; shift 2;;
+    -o|--outdir)    OUTDIR="${2:?}"; shift 2;;
+    -n|--name)      NAME="${2:?}"; shift 2;;
+    -c|--config)    CONFIG="${2:?}"; shift 2;;
+    -t|--threads)   overrides+=("THREADS=${2:?}"); shift 2;;
+    --kit|--kit-name) overrides+=("KIT_NAME=${2:?}"); shift 2;;
+    --multiplexed)  case "${2:?}" in yes|no) overrides+=("MULTIPLEXED=$2");; *) die "--multiplexed takes yes or no";; esac; shift 2;;
+    --min-q)        overrides+=("MIN_Q=${2:?}"); shift 2;;
+    --min-len)      overrides+=("MIN_LEN=${2:?}"); shift 2;;
+    --model)        overrides+=("DORADO_MODEL=${2:?}"); shift 2;;
+    --keep-intermediate) overrides+=("KEEP_INTERMEDIATE=1"); shift;;
+    --include-unclassified) overrides+=("INCLUDE_UNCLASSIFIED=1"); shift;;
+    --set)          [[ "${2:-}" == *=* ]] || die "--set needs KEY=VALUE"; overrides+=("$2"); shift 2;;
+    --force)        overrides+=("FORCE=1"); shift;;
+    --dry-run)      DRY_RUN=1; shift;;
+    -h|--help)      usage; exit 0;;
+    *) die "unknown option: $1 (see: ONT2cleanDuplex --help)";;
+  esac
+done
+export DRY_RUN
+
+[ -z "$CONFIG" ] || [ -f "$CONFIG" ] || die "config file not found: $CONFIG"
+load_config
+for kv in "${overrides[@]+"${overrides[@]}"}"; do export "${kv%%=*}=${kv#*=}"; done
+set_defaults
+setup_path
+
+# ---- check ---------------------------------------------------------------------
+if [ "$CMD" = check ]; then run_checks "$CHAIN"; exit $?; fi
+
+# ---- kit: is it a multiplexing (barcoding) kit? ----------------------------------------
+[ -n "$KIT_NAME" ] || die "no sequencing kit given: use --kit <name> (e.g. --kit SQK-NBD114-24) or KIT_NAME in the config"
+case "${MULTIPLEXED,,}" in
+  yes|no) ;;
+  *) guess="$(kit_multiplexed "$KIT_NAME")"
+     if [ "$guess" != unknown ]; then MULTIPLEXED="$guess"
+     elif [ -t 0 ] && [ -t 2 ]; then
+       while :; do
+         printf 'ONT2cleanDuplex does not know the kit "%s". Is it a barcoded (multiplexing) kit? [y/n]: ' "$KIT_NAME" >&2
+         read -r ans || ans=""
+         case "${ans,,}" in y|yes) MULTIPLEXED=yes; break;; n|no) MULTIPLEXED=no; break;; esac
+       done
+     else die "unknown kit '$KIT_NAME': tell me whether it is barcoded (multiplexing) with --multiplexed yes or --multiplexed no"
+     fi;;
+esac
+MULTIPLEXED="${MULTIPLEXED,,}"; export MULTIPLEXED KIT_NAME
+
+# ---- paths ---------------------------------------------------------------------
+[ -n "$OUTDIR" ] || die "output folder missing: use -o /path/to/results"
+mkdir -p "$OUTDIR"; OUTDIR="$(cd "$OUTDIR" && pwd)"
+[ -n "$NAME" ] || NAME="$(basename "$OUTDIR")"
+NAME="${NAME// /_}"
+BASECALL_DIR="$OUTDIR/01_basecalling"; CLEAN_DIR="$OUTDIR/02_cleanreads"
+LOGDIR="$OUTDIR/logs"; mkdir -p "$LOGDIR"
+
+if [ -n "$INPUT" ]; then
+  [ -e "$INPUT" ] || is_dry || die "input not found: $INPUT"
+  if [ -e "$INPUT" ]; then INPUT="$(cd "$(dirname "$INPUT")" && pwd)/$(basename "$INPUT")"; fi
+fi
+
+# What does <module> read?  $1=module  $2=previous module in this run ("" = first)
+resolve_input() {
+  local m="$1" prev="$2" v=""
+  if [ -z "$prev" ] && [ -n "$INPUT" ]; then v="$INPUT"
+  else
+    case "$m:$prev" in
+      cleanreads:basecalling)  v="$BASECALL_DIR/duplex";;
+      cleanreads:)             [ -d "$BASECALL_DIR/duplex" ] && v="$BASECALL_DIR/duplex";;
+    esac
+  fi
+  if [ -z "$v" ]; then
+    case "$m" in
+      basecalling) die "basecalling needs the pod5 folder: -i /path/to/pod5";;
+      cleanreads)  die "cleanreads needs duplex BAM/FASTQ files: -i /path  (nothing found in $BASECALL_DIR/duplex)";;
+      *)           die "$m: no input - give -i";;
+    esac
+  fi
+  # only the first module's input must exist now; later ones are produced during the run
+  if ! is_dry && [ -z "$prev" ]; then check_input "$m" "$v"; fi
+  printf '%s' "$v"
+}
+check_input() {
+  [ -e "$2" ] || die "$1: input not found: $2"
+  if [ "$1" = basecalling ] && [ ! -d "$2" ]; then die "basecalling: input must be a pod5 FOLDER: $2"; fi
+  return 0
+}
+
+downstream() {
+  case "$1" in
+    basecalling) echo "cleanreads";;
+    *) echo "";;
+  esac
+}
+
+run_module() {  # run_module <module> <input>
+  local m="$1" in="$2" marker="$OUTDIR/.done_$1" script="$LIB/$1.sh" c
+  export NAME BASECALL_DIR CLEAN_DIR
+  case "$m" in
+    basecalling) export POD5_DIR="$in";;
+    cleanreads)  export CLEAN_IN="$in";;
+  esac
+  if is_dry; then echo "--- $m ---" >&2; bash "$script"; return; fi
+  if [ "$CMD" = workflow ] && [ -f "$marker" ] && [ "${FORCE:-0}" != 1 ]; then
+    log "$m already completed - skipping (use --force to redo)"; return 0
+  fi
+  check_input "$m" "$in"
+  rm -f "$marker"
+  for c in $(downstream "$m"); do rm -f "$OUTDIR/.done_$c"; done   # outputs downstream are no longer up to date
+  bash "$script" 2>&1 | tee -a "$LOGDIR/$m.log"
+  touch "$marker"
+}
+
+log "ONT2cleanDuplex $VERSION | ${WF:-$CMD} | run: $NAME | output: $OUTDIR | config: ${CONFIG_USED:-none}"
+export THREADS FORCE
+
+if ! is_dry; then
+  run_checks "$CHAIN" >/dev/null || { run_checks "$CHAIN"; echo; echo "Fix the items above, then rerun."; exit 1; }
+fi
+
+# resolve every input first so mistakes are reported before hours of basecalling
+declare -A INPUT_OF=()
+prev=""
+for m in $CHAIN; do
+  INPUT_OF[$m]="$(resolve_input "$m" "$prev")"
+  prev="$m"
+done
+for m in $CHAIN; do
+  run_module "$m" "${INPUT_OF[$m]}"
+done
+
+if [ "$CMD" = workflow ]; then log "WORKFLOW DONE ($WF). Results in $OUTDIR"; else log "$CMD finished. Results in $OUTDIR"; fi
+case " $CHAIN " in *" basecalling "*) log "  duplex BAMs + duplex_counts.tsv: $BASECALL_DIR";; esac
+case " $CHAIN " in *" cleanreads "*) log "  clean reads (fastq/ fasta/) + cleanreads_report: $CLEAN_DIR";; esac
